@@ -1,20 +1,866 @@
-Bagus! Sekarang:
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DubID - Video Dubbing Indonesia</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #0d0d1a; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useRef, useEffect, useCallback } = React;
 
-1. Di kolom **"Name your file..."** → ketik **`index.html`**
-2. Tap area **"Enter file contents here"** di bawah
-3. **Hapus** teks yang ada
-4. **Paste** kode berikut:
+// ============================================================
+// DubID v2 - Video Dubbing + Text Remover (Blur)
+// Untuk Emergent AI - Groq API (Gratis)
+// ============================================================
 
-Saya buatkan dulu file HTML-nya yang sudah include semua kode DubID v2:
+const VOICE_OPTIONS = [
+  { id: "id-ID-GadisNeural", label: "🙍‍♀️ Gadis (Wanita)" },
+  { id: "id-ID-ArdiNeural", label: "🙍‍♂️ Ardi (Pria)" },
+];
 
-Oke! File **index.html** sudah siap. Sekarang lanjut:
+const KATA_SANTAI = {
+  "Anda": "kamu", "anda": "kamu",
+  "sangat": "banget", "Sangat": "Banget",
+  "saya": "aku", "Saya": "Aku",
+  "tidak": "nggak", "Tidak": "Nggak",
+  "karena": "soalnya", "Karena": "Soalnya",
+  "bagus": "keren", "Bagus": "Keren",
+  "luar biasa": "keren banget",
+  "merupakan": "adalah",
+  "tersebut": "ini",
+  "dikarenakan": "soalnya",
+  "silakan": "yuk",
+  "segera": "buruan",
+  "dapatkan": "buruan ambil",
+};
 
----
+function buatSantai(text) {
+  let r = text;
+  for (const [f, s] of Object.entries(KATA_SANTAI)) r = r.replaceAll(f, s);
+  return r;
+}
 
-1. Di kolom nama file → ketik **`index.html`**
-2. Tap area **"Enter file contents here"**
-3. Buka file **index** yang muncul di chat ini → **copy semua isinya**
-4. **Paste** ke editor GitHub
-5. Tap **"Commit changes..."** → tap **"Commit changes"** lagi
+function formatTime(s) {
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  const sec = Math.floor(s % 60), ms = Math.round((s % 1) * 1000);
+  return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')},${String(ms).padStart(3,'0')}`;
+}
 
-Setelah itu saya bantu aktifkan GitHub Pages! 🙏
+function exportSRT(segments) {
+  return segments.map((seg, i) =>
+    `${i+1}\n${formatTime(seg.start)} --> ${formatTime(seg.end)}\n${seg.translated}\n`
+  ).join("\n");
+}
+
+function downloadFile(content, filename) {
+  const blob = new Blob([content], { type: "text/plain" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
+
+function audioBufferToWav(buffer) {
+  const sr = buffer.sampleRate;
+  const data = buffer.getChannelData(0);
+  const samples = Int16Array.from(data, x => Math.max(-1, Math.min(1, x)) * 0x7fff);
+  const dataSize = samples.length * 2;
+  const wav = new ArrayBuffer(44 + dataSize);
+  const v = new DataView(wav);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0,"RIFF"); v.setUint32(4,36+dataSize,true); w(8,"WAVE"); w(12,"fmt ");
+  v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,1,true);
+  v.setUint32(24,sr,true); v.setUint32(28,sr*2,true); v.setUint16(32,2,true);
+  v.setUint16(34,16,true); w(36,"data"); v.setUint32(40,dataSize,true);
+  new Int16Array(wav,44).set(samples);
+  return new Blob([wav], { type:"audio/wav" });
+}
+
+async function transcribeWithGroq(audioBlob, apiKey, language) {
+  const fd = new FormData();
+  fd.append("file", audioBlob, "audio.wav");
+  fd.append("model", "whisper-large-v3-turbo");
+  fd.append("response_format", "verbose_json");
+  fd.append("timestamp_granularities[]", "segment");
+  if (language !== "auto") fd.append("language", language);
+  const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+    method: "POST",
+    headers: { "Authorization": `Bearer ${apiKey}` },
+    body: fd,
+  });
+  if (!res.ok) { const e = await res.json(); throw new Error(e?.error?.message || "Groq error"); }
+  return await res.json();
+}
+
+async function translateText(text, sourceLang = "auto") {
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${sourceLang}&tl=id&dt=t&q=${encodeURIComponent(text)}`;
+  const res = await fetch(url);
+  const data = await res.json();
+  const translated = data[0]?.map(i => i[0]).filter(Boolean).join("") || text;
+  return buatSantai(translated);
+}
+
+// ============================================================
+// KOMPONEN UTAMA
+// ============================================================
+function DubID() {
+  const [tab, setTab] = useState("dubbing"); // dubbing | blur
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem("groq_key") || "");
+  const [showKey, setShowKey] = useState(false);
+  const [voice, setVoice] = useState("id-ID-GadisNeural");
+  const [sourceLang, setSourceLang] = useState("auto");
+
+  // Video state
+  const [videoFile, setVideoFile] = useState(null);
+  const [videoURL, setVideoURL] = useState(null);
+
+  // Blur zones state
+  const [blurZones, setBlurZones] = useState([]);
+  const [isDrawing, setIsDrawing] = useState(false);
+  const [drawStart, setDrawStart] = useState(null);
+  const [drawCurrent, setDrawCurrent] = useState(null);
+  const [blurIntensity, setBlurIntensity] = useState(15);
+  const [showBlurOverlay, setShowBlurOverlay] = useState(true);
+
+  // Dubbing state
+  const [step, setStep] = useState("idle");
+  const [progress, setProgress] = useState({ stage: "", pct: 0, detail: "" });
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState("");
+  const [activeSubTab, setActiveSubTab] = useState("translated");
+  const [copyMsg, setCopyMsg] = useState("");
+  const [isDrag, setIsDrag] = useState(false);
+
+  const fileRef = useRef();
+  const videoRef = useRef();
+  const canvasRef = useRef();
+  const blurCanvasRef = useRef();
+  const containerRef = useRef();
+  const animFrameRef = useRef();
+
+  useEffect(() => {
+    if (apiKey) localStorage.setItem("groq_key", apiKey);
+  }, [apiKey]);
+
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.speechSynthesis) {
+      window.speechSynthesis.getVoices();
+    }
+  }, []);
+
+  // ── VIDEO HANDLING ──────────────────────────────────────
+  const handleFile = (file) => {
+    if (!file || !file.type.startsWith("video/")) {
+      setError("File harus berupa video!"); return;
+    }
+    setVideoFile(file);
+    const url = URL.createObjectURL(file);
+    setVideoURL(url);
+    setError("");
+    setStep("idle");
+    setResult(null);
+    setBlurZones([]);
+  };
+
+  // ── BLUR ZONE DRAWING ───────────────────────────────────
+  const getRelativePos = (e, el) => {
+    const rect = el.getBoundingClientRect();
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    return {
+      x: (clientX - rect.left) / rect.width,
+      y: (clientY - rect.top) / rect.height,
+    };
+  };
+
+  const handleDrawStart = (e) => {
+    if (tab !== "blur" || !videoURL) return;
+    e.preventDefault();
+    const el = e.currentTarget;
+    const pos = getRelativePos(e, el);
+    setIsDrawing(true);
+    setDrawStart(pos);
+    setDrawCurrent(pos);
+  };
+
+  const handleDrawMove = (e) => {
+    if (!isDrawing || !drawStart) return;
+    e.preventDefault();
+    const el = e.currentTarget;
+    const pos = getRelativePos(e, el);
+    setDrawCurrent(pos);
+  };
+
+  const handleDrawEnd = (e) => {
+    if (!isDrawing || !drawStart || !drawCurrent) return;
+    e.preventDefault();
+    const minSize = 0.02;
+    const w = Math.abs(drawCurrent.x - drawStart.x);
+    const h = Math.abs(drawCurrent.y - drawStart.y);
+    if (w > minSize && h > minSize) {
+      const zone = {
+        id: Date.now(),
+        x: Math.min(drawStart.x, drawCurrent.x),
+        y: Math.min(drawStart.y, drawCurrent.y),
+        w, h,
+        label: `Area ${blurZones.length + 1}`,
+      };
+      setBlurZones(prev => [...prev, zone]);
+    }
+    setIsDrawing(false);
+    setDrawStart(null);
+    setDrawCurrent(null);
+  };
+
+  const removeZone = (id) => setBlurZones(prev => prev.filter(z => z.id !== id));
+
+  // ── RENDER BLUR OVERLAY ─────────────────────────────────
+  // Real-time canvas blur overlay on video
+  const renderBlurFrame = useCallback(() => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas || blurZones.length === 0 || !showBlurOverlay) {
+      animFrameRef.current = requestAnimationFrame(renderBlurFrame);
+      return;
+    }
+
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+
+    // Draw video frame
+    try {
+      ctx.drawImage(video, 0, 0, w, h);
+    } catch { 
+      animFrameRef.current = requestAnimationFrame(renderBlurFrame);
+      return;
+    }
+
+    // Apply blur to each zone
+    blurZones.forEach(zone => {
+      const zx = Math.round(zone.x * w);
+      const zy = Math.round(zone.y * h);
+      const zw = Math.round(zone.w * w);
+      const zh = Math.round(zone.h * h);
+
+      if (zw < 1 || zh < 1) return;
+
+      // Extract zone pixels
+      try {
+        const imageData = ctx.getImageData(zx, zy, zw, zh);
+        const blurred = stackBlur(imageData, blurIntensity);
+        ctx.putImageData(blurred, zx, zy);
+      } catch (e) {}
+    });
+
+    animFrameRef.current = requestAnimationFrame(renderBlurFrame);
+  }, [blurZones, blurIntensity, showBlurOverlay]);
+
+  useEffect(() => {
+    if (videoURL && tab === "blur") {
+      animFrameRef.current = requestAnimationFrame(renderBlurFrame);
+      return () => { if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current); };
+    }
+  }, [videoURL, tab, renderBlurFrame]);
+
+  // Update canvas size when video loads
+  const handleVideoLoaded = (e) => {
+    const video = e.target;
+    if (canvasRef.current) {
+      canvasRef.current.width = video.videoWidth || 640;
+      canvasRef.current.height = video.videoHeight || 360;
+    }
+  };
+
+  // ── EXPORT VIDEO WITH BLUR ──────────────────────────────
+  const exportBlurredVideo = async () => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas || blurZones.length === 0) {
+      setError("Tambahkan minimal 1 area blur dulu!"); return;
+    }
+
+    setStep("exporting");
+    setProgress({ stage: "Menyiapkan export...", pct: 5, detail: "" });
+
+    try {
+      // Setup MediaRecorder
+      const stream = canvas.captureStream(30);
+
+      // Tambah audio dari video asli
+      const audioCtx = new AudioContext();
+      const src = audioCtx.createMediaElementSource(video);
+      const dest = audioCtx.createMediaStreamDestination();
+      src.connect(dest);
+      src.connect(audioCtx.destination);
+      stream.addTrack(dest.stream.getAudioTracks()[0]);
+
+      const recorder = new MediaRecorder(stream, {
+        mimeType: MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
+          ? "video/webm;codecs=vp9"
+          : "video/webm",
+      });
+
+      const chunks = [];
+      recorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+
+      recorder.onstop = () => {
+        const blob = new Blob(chunks, { type: "video/webm" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = (videoFile?.name?.replace(/\.[^.]+$/, "") || "video") + "_blurred.webm";
+        a.click();
+        URL.revokeObjectURL(url);
+        setStep("idle");
+        setProgress({ stage: "", pct: 0, detail: "" });
+      };
+
+      // Play video dari awal
+      video.currentTime = 0;
+      await new Promise(r => setTimeout(r, 300));
+
+      recorder.start(100);
+      video.play();
+
+      // Progress tracking
+      const duration = video.duration;
+      const progressInterval = setInterval(() => {
+        const pct = Math.min(99, Math.round((video.currentTime / duration) * 100));
+        setProgress({
+          stage: "Merender video...",
+          pct,
+          detail: `${video.currentTime.toFixed(1)}s / ${duration.toFixed(1)}s`,
+        });
+      }, 500);
+
+      video.onended = () => {
+        clearInterval(progressInterval);
+        recorder.stop();
+        setProgress({ stage: "✅ Selesai! Mendownload...", pct: 100, detail: "" });
+      };
+
+    } catch (err) {
+      setError("❌ Export gagal: " + err.message);
+      setStep("idle");
+    }
+  };
+
+  // ── DUBBING PROCESS ─────────────────────────────────────
+  const handleDubbing = async () => {
+    if (!videoFile) return setError("Upload video dulu!");
+    if (!apiKey.trim()) return setError("Isi Groq API Key dulu!");
+
+    setStep("processing"); setError("");
+
+    try {
+      setProgress({ stage: "Mengekstrak audio...", pct: 10, detail: "" });
+      await new Promise(r => setTimeout(r, 300));
+
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const arrayBuffer = await videoFile.arrayBuffer();
+      let audioBuffer;
+      try {
+        audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+      } catch {
+        throw new Error("Gagal membaca audio. Pastikan video punya audio.");
+      }
+
+      const offCtx = new OfflineAudioContext(1, audioBuffer.sampleRate * audioBuffer.duration, audioBuffer.sampleRate);
+      const src = offCtx.createBufferSource();
+      src.buffer = audioBuffer; src.connect(offCtx.destination); src.start();
+      const rendered = await offCtx.startRendering();
+      const wavBlob = audioBufferToWav(rendered);
+
+      setProgress({ stage: "Transkripsi Groq Whisper...", pct: 25, detail: "Memproses suara..." });
+      const transcription = await transcribeWithGroq(wavBlob, apiKey.trim(), sourceLang);
+      const segments = transcription.segments || [];
+      const detectedLang = transcription.language || "unknown";
+
+      if (!segments.length) throw new Error("Tidak ada suara terdeteksi.");
+
+      setProgress({ stage: "Menerjemahkan...", pct: 50, detail: `${segments.length} segmen` });
+
+      const translated = [];
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        const txt = detectedLang === "id"
+          ? buatSantai(seg.text.trim())
+          : await translateText(seg.text.trim(), detectedLang);
+        translated.push({ id: i+1, start: seg.start, end: seg.end, original: seg.text.trim(), translated: txt });
+        const pct = 50 + Math.round((i / segments.length) * 35);
+        setProgress({ stage: "Menerjemahkan...", pct, detail: `${i+1}/${segments.length}` });
+        await new Promise(r => setTimeout(r, 40));
+      }
+
+      setProgress({ stage: "✅ Selesai!", pct: 100, detail: "" });
+      await new Promise(r => setTimeout(r, 400));
+
+      setResult({ videoName: videoFile.name, videoURL, detectedLang, segments: translated });
+      setStep("done");
+    } catch (err) {
+      setError("❌ " + err.message);
+      setStep("error");
+    }
+  };
+
+  const playWithDubbing = () => {
+    const video = videoRef.current;
+    if (!video || !result) return;
+
+    const synth = typeof window !== "undefined" ? window.speechSynthesis : null;
+    if (!synth) {
+      setError("Browser kamu tidak mendukung Text-to-Speech. Coba di Chrome Android.");
+      return;
+    }
+
+    video.muted = true;
+    video.currentTime = 0;
+    const segs = result.segments;
+    let lastId = -1;
+
+    const check = () => {
+      if (!video || video.paused) return;
+      const t = video.currentTime;
+      for (const seg of segs) {
+        if (t >= seg.start - 0.05 && t < seg.start + 0.4 && seg.id !== lastId) {
+          synth.cancel();
+          const u = new SpeechSynthesisUtterance(seg.translated);
+          u.lang = "id-ID";
+          u.rate = Math.min(seg.translated.length / Math.max((seg.end - seg.start) * 3.5, 1), 1.6);
+          u.pitch = voice.includes("Gadis") ? 1.1 : 0.85;
+          const voices = synth.getVoices ? synth.getVoices() : [];
+          const idV = voices.find(v => v.lang === "id-ID" || v.lang === "id_ID");
+          if (idV) u.voice = idV;
+          synth.speak(u);
+          lastId = seg.id;
+          break;
+        }
+      }
+      requestAnimationFrame(check);
+    };
+    video.play();
+    requestAnimationFrame(check);
+    video.onpause = () => { synth.cancel(); lastId = -1; };
+    video.onseeked = () => { synth.cancel(); lastId = -1; };
+  };
+
+  const handleReset = () => {
+    setStep("idle"); setVideoFile(null);
+    if (videoURL) URL.revokeObjectURL(videoURL);
+    setVideoURL(null); setResult(null);
+    setError(""); setBlurZones([]);
+    setProgress({ stage: "", pct: 0, detail: "" });
+    if (typeof window !== "undefined" && window.speechSynthesis) window.speechSynthesis.cancel();
+    if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+  };
+
+  const baseName = (videoFile?.name || result?.videoName || "video").replace(/\.[^.]+$/, "");
+
+  // ── RENDER ───────────────────────────────────────────────
+  return (
+    <div style={S.app}>
+      <style>{`
+        @keyframes spin { to { transform:rotate(360deg); } }
+        @keyframes fadeUp { from{opacity:0;transform:translateY(14px);}to{opacity:1;transform:translateY(0);} }
+        @keyframes pulse { 0%,100%{opacity:1;}50%{opacity:.4;} }
+        *{box-sizing:border-box;margin:0;padding:0;}
+        ::-webkit-scrollbar{width:4px;}::-webkit-scrollbar-track{background:#0d0d1a;}::-webkit-scrollbar-thumb{background:#2d2d5e;border-radius:2px;}
+        select option{background:#1a1a3e;color:#e2e8f0;}
+        button:hover{opacity:.85;}
+        input:focus{outline:none;border-color:#6366f1!important;}
+      `}</style>
+
+      {/* HEADER */}
+      <div style={S.header}>
+        <div style={S.hInner}>
+          <div style={S.logoRow}>
+            <span style={S.logoIcon}>🎬</span>
+            <div>
+              <div style={S.logoTxt}>DubID <span style={{ fontSize:12, color:"#4c4c8a", fontWeight:400 }}>v2</span></div>
+              <div style={S.logoSub}>Dubbing + Hapus Teks Video</div>
+            </div>
+            <span style={S.freeBadge}>100% GRATIS</span>
+          </div>
+
+          {/* Main Tabs */}
+          <div style={S.mainTabs}>
+            <button style={{ ...S.mainTab, ...(tab==="dubbing" ? S.mainTabOn : {}) }} onClick={() => setTab("dubbing")}>
+              🎙️ Dubbing Indonesia
+            </button>
+            <button style={{ ...S.mainTab, ...(tab==="blur" ? S.mainTabOn : {}) }} onClick={() => setTab("blur")}>
+              🌫️ Hapus Teks (Blur)
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div style={S.wrap}>
+
+        {/* ══════════════════════════════════════════════════ */}
+        {/* TAB: DUBBING                                       */}
+        {/* ══════════════════════════════════════════════════ */}
+        {tab === "dubbing" && (
+          <div style={{ animation:"fadeUp .3s ease" }}>
+
+            {/* Config */}
+            <div style={S.card}>
+              <div style={S.cardTitle}>⚙️ Konfigurasi</div>
+              <div style={S.row3}>
+                <div style={{ flex:2 }}>
+                  <label style={S.lbl}>🔑 Groq API Key</label>
+                  <div style={{ position:"relative" }}>
+                    <input type={showKey?"text":"password"} value={apiKey}
+                      onChange={e=>setApiKey(e.target.value)}
+                      placeholder="gsk_xxxxxxxxxxxx" style={S.input} />
+                    <button style={S.eyeBtn} onClick={()=>setShowKey(!showKey)}>{showKey?"🙈":"👁️"}</button>
+                  </div>
+                  <p style={S.hint}>Gratis di <a href="https://console.groq.com" target="_blank" style={{color:"#818cf8"}}>console.groq.com</a></p>
+                </div>
+                <div style={{ flex:1 }}>
+                  <label style={S.lbl}>🔊 Suara</label>
+                  <select value={voice} onChange={e=>setVoice(e.target.value)} style={S.select}>
+                    {VOICE_OPTIONS.map(v=><option key={v.id} value={v.id}>{v.label}</option>)}
+                  </select>
+                </div>
+                <div style={{ flex:1 }}>
+                  <label style={S.lbl}>🌐 Bahasa Video</label>
+                  <select value={sourceLang} onChange={e=>setSourceLang(e.target.value)} style={S.select}>
+                    <option value="auto">🔍 Auto Detect</option>
+                    <option value="en">🇺🇸 English</option>
+                    <option value="zh">🇨🇳 Chinese</option>
+                    <option value="ko">🇰🇷 Korean</option>
+                    <option value="ja">🇯🇵 Japanese</option>
+                    <option value="th">🇹🇭 Thai</option>
+                    <option value="ms">🇲🇾 Malay</option>
+                    <option value="ar">🇸🇦 Arabic</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {step !== "done" ? (
+              <div style={S.card}>
+                {/* Upload */}
+                <div style={{...S.drop,...(isDrag?S.dropDrag:{}),...(videoFile?S.dropFilled:{})}}
+                  onDragOver={e=>{e.preventDefault();setIsDrag(true);}}
+                  onDragLeave={()=>setIsDrag(false)}
+                  onDrop={e=>{e.preventDefault();setIsDrag(false);handleFile(e.dataTransfer.files[0]);}}
+                  onClick={()=>!videoFile&&fileRef.current?.click()}>
+                  <input ref={fileRef} type="file" accept="video/*" style={{display:"none"}} onChange={e=>handleFile(e.target.files[0])} />
+                  {!videoFile ? (
+                    <div style={{textAlign:"center"}}>
+                      <div style={{fontSize:48,marginBottom:10}}>🎬</div>
+                      <p style={{fontSize:15,fontWeight:700,color:"#c7d2fe",marginBottom:5}}>Tap untuk pilih video</p>
+                      <p style={{fontSize:12,color:"#4c4c8a"}}>MP4 · MOV · AVI · MKV · WebM</p>
+                    </div>
+                  ) : (
+                    <div style={{display:"flex",alignItems:"center",gap:12}}>
+                      <span style={{fontSize:32}}>🎥</span>
+                      <div style={{flex:1,minWidth:0}}>
+                        <p style={{fontSize:14,fontWeight:700,color:"#e2e8f0",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{videoFile.name}</p>
+                        <p style={{fontSize:12,color:"#6366f1"}}>{(videoFile.size/(1024*1024)).toFixed(1)} MB</p>
+                      </div>
+                      <button style={S.removeBtn} onClick={e=>{e.stopPropagation();handleReset();}}>✕</button>
+                    </div>
+                  )}
+                </div>
+
+                {videoURL && <video ref={videoRef} src={videoURL} controls style={S.vidPrev} onLoadedMetadata={handleVideoLoaded} />}
+                {error && <div style={S.errBox}>{error}</div>}
+
+                {step==="processing" && (
+                  <div style={S.progBox}>
+                    <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:10}}>
+                      <div style={S.spinner} />
+                      <div>
+                        <p style={{fontSize:14,fontWeight:700,color:"#c7d2fe"}}>{progress.stage}</p>
+                        {progress.detail&&<p style={{fontSize:12,color:"#6366f1",animation:"pulse 1.5s infinite"}}>{progress.detail}</p>}
+                      </div>
+                    </div>
+                    <div style={S.progBar}><div style={{...S.progFill,width:`${progress.pct}%`}} /></div>
+                    <p style={{fontSize:11,color:"#4c4c8a",marginTop:5,textAlign:"right"}}>{progress.pct}%</p>
+                  </div>
+                )}
+
+                <button style={{...S.btnMain,...(!videoFile||step==="processing"?S.btnOff:{})}}
+                  onClick={handleDubbing} disabled={!videoFile||step==="processing"}>
+                  {step==="processing" ? "⏳ Memproses..." : "🚀 Mulai Dubbing"}
+                </button>
+              </div>
+            ) : (
+              <div style={{animation:"fadeUp .3s ease"}}>
+                {/* Stats */}
+                <div style={S.statsRow}>
+                  {[
+                    {icon:"📁",label:"File",val:(result.videoName||"").slice(0,28)},
+                    {icon:"🌐",label:"Bahasa",val:result.detectedLang},
+                    {icon:"📝",label:"Segmen",val:result.segments.length+" baris"},
+                  ].map(item=>(
+                    <div key={item.label} style={S.statItem}>
+                      <span style={{fontSize:20}}>{item.icon}</span>
+                      <div>
+                        <p style={{fontSize:10,color:"#4c4c8a",marginBottom:2}}>{item.label}</p>
+                        <p style={{fontSize:13,fontWeight:700,color:"#c7d2fe"}}>{item.val}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div style={S.card}>
+                  <div style={S.cardTitle}>🎬 Video + Dubbing</div>
+                  <video ref={videoRef} src={result.videoURL} controls style={S.vidPrev} />
+                  <button style={{...S.btnMain,marginTop:12}} onClick={playWithDubbing}>▶️ Play dengan Dubbing Indonesia</button>
+                  <p style={{fontSize:11,color:"#4c4c8a",marginTop:6,textAlign:"center"}}>Suara asli dimatikan, dubbing Indonesia otomatis menyesuaikan</p>
+                </div>
+
+                <div style={S.card}>
+                  <div style={S.cardTitle}>📝 Hasil Terjemahan</div>
+                  <div style={{display:"flex",gap:6,marginBottom:12}}>
+                    {[{id:"translated",label:"🇮🇩 Indonesia"},{id:"bilingual",label:"🔄 Dua Bahasa"},{id:"original",label:"📄 Asli"}].map(t=>(
+                      <button key={t.id} style={{...S.tab,...(activeSubTab===t.id?S.tabOn:{})}} onClick={()=>setActiveSubTab(t.id)}>{t.label}</button>
+                    ))}
+                  </div>
+                  <div style={S.subList}>
+                    {result.segments.map(seg=>(
+                      <div key={seg.id} style={S.subItem}>
+                        <div style={{display:"flex",gap:8,alignItems:"center",marginBottom:5}}>
+                          <span style={{fontSize:11,color:"#2d2d5e",fontWeight:800}}>#{seg.id}</span>
+                          <span style={{fontSize:11,background:"#1a1a3e",color:"#818cf8",padding:"2px 8px",borderRadius:4}}>{formatTime(seg.start).slice(0,8)} → {formatTime(seg.end).slice(0,8)}</span>
+                        </div>
+                        {activeSubTab!=="translated"&&<p style={{fontSize:13,color:"#4c4c8a",fontStyle:"italic",marginBottom:4,lineHeight:1.5}}>{seg.original}</p>}
+                        {activeSubTab!=="original"&&<p style={{fontSize:14,color:"#e2e8f0",lineHeight:1.6,fontWeight:500}}>{seg.translated}</p>}
+                      </div>
+                    ))}
+                  </div>
+                  <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+                    <button style={S.btnGhost} onClick={()=>{
+                      const text=result.segments.map(s=>activeSubTab==="original"?s.original:activeSubTab==="bilingual"?`${s.original}\n${s.translated}`:s.translated).join("\n\n");
+                      navigator.clipboard.writeText(text);
+                      setCopyMsg("✅ Tersalin!");setTimeout(()=>setCopyMsg(""),2000);
+                    }}>{copyMsg||"📋 Copy Semua"}</button>
+                    <button style={S.btnGhost} onClick={()=>downloadFile(exportSRT(result.segments),baseName+"_ID.srt")}>⬇️ Download SRT</button>
+                    <button style={{...S.btnGhost,gridColumn:"1/-1",background:"rgba(99,102,241,.15)",border:"1px solid rgba(99,102,241,.4)",color:"#818cf8"}} onClick={handleReset}>🔄 Video Baru</button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ══════════════════════════════════════════════════ */}
+        {/* TAB: BLUR TEXT REMOVER                            */}
+        {/* ══════════════════════════════════════════════════ */}
+        {tab === "blur" && (
+          <div style={{animation:"fadeUp .3s ease"}}>
+
+            <div style={S.card}>
+              <div style={S.cardTitle}>🌫️ Hapus Teks dengan Blur</div>
+              <p style={{fontSize:13,color:"#4c4c8a",marginBottom:16,lineHeight:1.6}}>
+                1. Upload video → 2. <strong style={{color:"#c7d2fe"}}>Gambar kotak</strong> di area teks yang mau dihapus → 3. Export video
+              </p>
+
+              {/* Upload */}
+              {!videoURL ? (
+                <div style={{...S.drop,marginBottom:0}}
+                  onClick={()=>fileRef.current?.click()}
+                  onDragOver={e=>{e.preventDefault();setIsDrag(true);}}
+                  onDragLeave={()=>setIsDrag(false)}
+                  onDrop={e=>{e.preventDefault();setIsDrag(false);handleFile(e.dataTransfer.files[0]);}}>
+                  <input ref={fileRef} type="file" accept="video/*" style={{display:"none"}} onChange={e=>handleFile(e.target.files[0])} />
+                  <div style={{textAlign:"center"}}>
+                    <div style={{fontSize:48,marginBottom:10}}>🎬</div>
+                    <p style={{fontSize:15,fontWeight:700,color:"#c7d2fe",marginBottom:5}}>Tap untuk pilih video</p>
+                    <p style={{fontSize:12,color:"#4c4c8a"}}>MP4 · MOV · AVI · MKV</p>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {/* Blur intensity slider */}
+                  <div style={{marginBottom:14}}>
+                    <label style={S.lbl}>💨 Intensitas Blur: <strong style={{color:"#c7d2fe"}}>{blurIntensity}px</strong></label>
+                    <input type="range" min={5} max={40} value={blurIntensity}
+                      onChange={e=>setBlurIntensity(Number(e.target.value))}
+                      style={{width:"100%",accentColor:"#6366f1"}} />
+                  </div>
+
+                  {/* Tips */}
+                  <div style={{background:"rgba(99,102,241,.08)",border:"1px solid rgba(99,102,241,.2)",borderRadius:8,padding:"10px 14px",marginBottom:14,fontSize:12,color:"#818cf8"}}>
+                    ✏️ <strong>Cara tandai:</strong> Tap & drag di atas video untuk menggambar kotak blur di area teks
+                  </div>
+
+                  {/* Video + Canvas overlay container */}
+                  <div ref={containerRef} style={{position:"relative",width:"100%",borderRadius:10,overflow:"hidden",background:"#000",marginBottom:14,touchAction:"none"}}
+                    onMouseDown={handleDrawStart} onMouseMove={handleDrawMove} onMouseUp={handleDrawEnd}
+                    onTouchStart={handleDrawStart} onTouchMove={handleDrawMove} onTouchEnd={handleDrawEnd}>
+
+                    {/* Original video (hidden, used as source) */}
+                    <video ref={videoRef} src={videoURL} controls={false}
+                      style={{width:"100%",display:"block",opacity:0,position:"absolute"}}
+                      onLoadedMetadata={handleVideoLoaded}
+                      onPlay={()=>{ if(canvasRef.current){ const v=videoRef.current; canvasRef.current.width=v.videoWidth||640; canvasRef.current.height=v.videoHeight||360; }}} />
+
+                    {/* Canvas showing blurred video */}
+                    <canvas ref={canvasRef} style={{width:"100%",display:"block",borderRadius:10}} />
+
+                    {/* Drawing overlay (SVG) */}
+                    <svg style={{position:"absolute",top:0,left:0,width:"100%",height:"100%",pointerEvents:"none"}}>
+                      {blurZones.map(zone=>(
+                        <rect key={zone.id}
+                          x={`${zone.x*100}%`} y={`${zone.y*100}%`}
+                          width={`${zone.w*100}%`} height={`${zone.h*100}%`}
+                          fill="none" stroke="#6366f1" strokeWidth="2" strokeDasharray="6,3"
+                          opacity="0.8" />
+                      ))}
+                      {isDrawing && drawStart && drawCurrent && (
+                        <rect
+                          x={`${Math.min(drawStart.x,drawCurrent.x)*100}%`}
+                          y={`${Math.min(drawStart.y,drawCurrent.y)*100}%`}
+                          width={`${Math.abs(drawCurrent.x-drawStart.x)*100}%`}
+                          height={`${Math.abs(drawCurrent.y-drawStart.y)*100}%`}
+                          fill="rgba(99,102,241,0.15)" stroke="#6366f1" strokeWidth="2"
+                          strokeDasharray="6,3" />
+                      )}
+                    </svg>
+                  </div>
+
+                  {/* Video controls */}
+                  <video src={videoURL} controls style={{width:"100%",borderRadius:8,marginBottom:14}}
+                    onPlay={e=>{ videoRef.current.currentTime=e.target.currentTime; videoRef.current.play(); }}
+                    onPause={e=>{ videoRef.current.pause(); videoRef.current.currentTime=e.target.currentTime; }}
+                    onSeeked={e=>{ videoRef.current.currentTime=e.target.currentTime; }} />
+
+                  {/* Zones list */}
+                  {blurZones.length > 0 && (
+                    <div style={{marginBottom:14}}>
+                      <label style={S.lbl}>📍 Area yang Ditandai ({blurZones.length})</label>
+                      <div style={{display:"flex",flexDirection:"column",gap:6}}>
+                        {blurZones.map(zone=>(
+                          <div key={zone.id} style={{display:"flex",alignItems:"center",background:"#0d0d1a",border:"1px solid #1e1e4a",borderRadius:7,padding:"7px 12px",gap:10}}>
+                            <span style={{fontSize:13,color:"#c7d2fe",flex:1}}>{zone.label} — {Math.round(zone.w*100)}% × {Math.round(zone.h*100)}%</span>
+                            <button style={{background:"rgba(239,68,68,.1)",border:"1px solid rgba(239,68,68,.3)",color:"#fca5a5",borderRadius:5,padding:"3px 8px",cursor:"pointer",fontSize:12}} onClick={()=>removeZone(zone.id)}>Hapus</button>
+                          </div>
+                        ))}
+                        <button style={{background:"rgba(239,68,68,.05)",border:"1px dashed rgba(239,68,68,.2)",borderRadius:7,padding:"6px",color:"#4c4c8a",cursor:"pointer",fontSize:12}} onClick={()=>setBlurZones([])}>🗑️ Hapus Semua Area</button>
+                      </div>
+                    </div>
+                  )}
+
+                  {error && <div style={S.errBox}>{error}</div>}
+
+                  {step==="exporting" && (
+                    <div style={{...S.progBox,marginBottom:14}}>
+                      <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:10}}>
+                        <div style={S.spinner} />
+                        <div>
+                          <p style={{fontSize:14,fontWeight:700,color:"#c7d2fe"}}>{progress.stage}</p>
+                          {progress.detail&&<p style={{fontSize:12,color:"#6366f1"}}>{progress.detail}</p>}
+                        </div>
+                      </div>
+                      <div style={S.progBar}><div style={{...S.progFill,width:`${progress.pct}%`}} /></div>
+                    </div>
+                  )}
+
+                  <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+                    <button style={{...S.btnMain,background:"linear-gradient(90deg,#6366f1,#7c3aed)",...(step==="exporting"||blurZones.length===0?S.btnOff:{})}}
+                      onClick={exportBlurredVideo} disabled={step==="exporting"||blurZones.length===0}>
+                      {step==="exporting" ? "⏳ Merender..." : "⬇️ Export Video"}
+                    </button>
+                    <button style={{...S.btnGhost,color:"#fca5a5",borderColor:"rgba(239,68,68,.3)"}} onClick={handleReset}>🗑️ Reset</button>
+                  </div>
+
+                  <p style={{fontSize:11,color:"#2d2d5e",marginTop:10,textAlign:"center"}}>
+                    Video diekspor dalam format WebM — bisa diputar di semua browser & HP
+                  </p>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── STACK BLUR ALGORITHM ─────────────────────────────────
+function stackBlur(imageData, radius) {
+  const { data, width, height } = imageData;
+  const out = new Uint8ClampedArray(data);
+  const r = Math.floor(radius);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let rSum = 0, gSum = 0, bSum = 0, count = 0;
+      for (let ky = -r; ky <= r; ky++) {
+        for (let kx = -r; kx <= r; kx++) {
+          const nx = Math.min(Math.max(x + kx, 0), width - 1);
+          const ny = Math.min(Math.max(y + ky, 0), height - 1);
+          const idx = (ny * width + nx) * 4;
+          rSum += data[idx]; gSum += data[idx+1]; bSum += data[idx+2];
+          count++;
+        }
+      }
+      const i = (y * width + x) * 4;
+      out[i] = rSum/count; out[i+1] = gSum/count; out[i+2] = bSum/count; out[i+3] = data[i+3];
+    }
+  }
+  return new ImageData(out, width, height);
+}
+
+const S = {
+  app: { minHeight:"100vh", background:"#0d0d1a", fontFamily:"'Segoe UI',system-ui,sans-serif", color:"#e2e8f0", paddingBottom:48 },
+  header: { background:"linear-gradient(135deg,#1a1a3e,#0d0d1a)", borderBottom:"1px solid #1e1e4a", padding:"14px 20px 0", marginBottom:20, position:"sticky", top:0, zIndex:10 },
+  hInner: { maxWidth:720, margin:"0 auto" },
+  logoRow: { display:"flex", alignItems:"center", gap:12, marginBottom:14 },
+  logoIcon: { fontSize:26, background:"linear-gradient(135deg,#6366f1,#8b5cf6)", borderRadius:10, padding:"6px 10px" },
+  logoTxt: { fontSize:20, fontWeight:900, color:"#c7d2fe", letterSpacing:"-0.5px" },
+  logoSub: { fontSize:11, color:"#4c4c8a" },
+  freeBadge: { marginLeft:"auto", background:"rgba(99,102,241,.15)", border:"1px solid rgba(99,102,241,.4)", color:"#818cf8", fontSize:10, fontWeight:800, padding:"3px 10px", borderRadius:99, letterSpacing:"1px" },
+  mainTabs: { display:"flex", gap:0, borderBottom:"1px solid #1e1e4a" },
+  mainTab: { flex:1, padding:"10px 8px", background:"none", border:"none", color:"#4c4c8a", fontSize:13, fontWeight:600, cursor:"pointer", borderBottom:"2px solid transparent", transition:"all .2s" },
+  mainTabOn: { color:"#818cf8", borderBottom:"2px solid #6366f1" },
+  wrap: { maxWidth:720, margin:"0 auto", padding:"0 16px" },
+  card: { background:"#13132e", border:"1px solid #1e1e4a", borderRadius:14, padding:20, marginBottom:14 },
+  cardTitle: { fontSize:13, fontWeight:700, color:"#818cf8", marginBottom:14, textTransform:"uppercase", letterSpacing:"0.5px" },
+  row3: { display:"flex", gap:10, flexWrap:"wrap" },
+  lbl: { display:"block", fontSize:11, fontWeight:700, color:"#4c4c8a", marginBottom:6, textTransform:"uppercase", letterSpacing:"0.5px" },
+  input: { width:"100%", padding:"10px 40px 10px 12px", background:"#0d0d1a", border:"1px solid #2d2d5e", borderRadius:8, color:"#e2e8f0", fontSize:13, fontFamily:"monospace" },
+  eyeBtn: { position:"absolute", right:10, top:"50%", transform:"translateY(-50%)", background:"none", border:"none", cursor:"pointer", fontSize:16 },
+  select: { width:"100%", padding:"10px 12px", background:"#0d0d1a", border:"1px solid #2d2d5e", borderRadius:8, color:"#e2e8f0", fontSize:13, cursor:"pointer" },
+  hint: { fontSize:11, color:"#2d2d5e", marginTop:4 },
+  drop: { border:"2px dashed #2d2d5e", borderRadius:12, padding:"32px 20px", cursor:"pointer", marginBottom:16, textAlign:"center", transition:"all .2s" },
+  dropDrag: { border:"2px dashed #6366f1", background:"rgba(99,102,241,.05)" },
+  dropFilled: { border:"2px solid #22c55e", background:"rgba(34,197,94,.04)", cursor:"default", textAlign:"left", padding:"14px 16px" },
+  removeBtn: { background:"rgba(239,68,68,.1)", border:"1px solid rgba(239,68,68,.3)", color:"#fca5a5", borderRadius:6, padding:"4px 9px", cursor:"pointer", fontSize:12, fontWeight:600 },
+  vidPrev: { width:"100%", borderRadius:8, maxHeight:280, background:"#000", marginBottom:4 },
+  errBox: { background:"rgba(239,68,68,.08)", border:"1px solid rgba(239,68,68,.25)", borderRadius:8, padding:"10px 14px", fontSize:13, color:"#fca5a5", marginBottom:14 },
+  progBox: { background:"#0d0d1a", border:"1px solid #1e1e4a", borderRadius:10, padding:"14px 16px", marginBottom:14 },
+  progBar: { height:6, background:"#1e1e4a", borderRadius:99, overflow:"hidden" },
+  progFill: { height:"100%", background:"linear-gradient(90deg,#6366f1,#8b5cf6)", borderRadius:99, transition:"width .4s ease" },
+  spinner: { width:26, height:26, border:"3px solid #1e1e4a", borderTop:"3px solid #6366f1", borderRadius:"50%", animation:"spin .7s linear infinite", flexShrink:0 },
+  btnMain: { width:"100%", padding:13, background:"linear-gradient(90deg,#6366f1,#7c3aed)", color:"#fff", border:"none", borderRadius:10, fontSize:14, fontWeight:800, cursor:"pointer" },
+  btnOff: { opacity:.35, cursor:"not-allowed" },
+  btnGhost: { padding:"10px 12px", background:"#0d0d1a", border:"1px solid #2d2d5e", borderRadius:8, color:"#4c4c8a", fontSize:12, fontWeight:600, cursor:"pointer" },
+  statsRow: { display:"flex", gap:10, marginBottom:14, flexWrap:"wrap" },
+  statItem: { flex:"1 1 140px", background:"#13132e", border:"1px solid #1e1e4a", borderRadius:10, padding:"10px 14px", display:"flex", gap:10, alignItems:"center" },
+  tab: { padding:"6px 12px", background:"none", border:"1px solid #2d2d5e", borderRadius:7, color:"#4c4c8a", fontSize:12, cursor:"pointer", fontWeight:600 },
+  tabOn: { background:"#6366f1", border:"1px solid #6366f1", color:"#fff" },
+  subList: { maxHeight:360, overflowY:"auto", display:"flex", flexDirection:"column", gap:7, marginBottom:14 },
+  subItem: { background:"#0d0d1a", borderRadius:9, padding:"11px 13px", border:"1px solid #1e1e4a" },
+};
+
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<DubID />);
+  </script>
+</body>
+</html>
